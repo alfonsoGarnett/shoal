@@ -10,6 +10,7 @@
 - **Renaming a hub with DNS waits for Tailscale to switch hostnames before recreating Serve routes.** Recreating `tailscale serve` before `Self.DNSName` updated (or while rolling back after a cold Let's Encrypt certificate took longer than 25 s) could leave Serve bound to the wrong hostname and the hub unreachable. Shoal now waits for the target DNS name before restoring Serve in both directions and allows 90 s for the first certificate.
 
 - **A failed Funnel publish no longer takes down what was already public.** A client/daemon version warning from Tailscale made the Serve state unreadable after the existing group had been stopped, so publishing lost the old link and created nothing. Only stdout is parsed now, and publishing no longer stops anything.
+- **Starting before Tailscale at boot no longer hides Serve routes permanently.** If `tailscaled` was not yet running when the hub probed its adapters at startup, Shoal stayed without its Tailscale, Serve, Funnel and Push capabilities until restarted by hand. When the Tailscale CLI is installed but not yet ready at startup, Shoal now watches in the background and restarts once Tailscale reaches `Running`, and the Windows installer adds a 30 s logon delay to the scheduled task.
 
 ### Added
 

@@ -111,6 +111,7 @@ Step 6 "Automatic startup ($Task task)"
 Remove-Startup  # one supervisor per hub: replaces an older install, including the pre-rename task
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument "-m core --home `"$Dir\data`" --port 8790 --bind 127.0.0.1 --auto-deps" -WorkingDirectory $App
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$trigger.Delay = 'PT30S'  # give tailscaled time to start after boot before probing it
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $Task -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $Task
