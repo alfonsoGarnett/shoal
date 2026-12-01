@@ -1134,4 +1134,64 @@ _avisos = (APP / "site" / "avisos.js").read_text(encoding="utf-8")
 check("${l.title}" not in _avisos and "${esc(l.title)}" in _avisos,
       "ui: notification titles (device and service names) are escaped")
 
+# ---------- tailscale: probe and post-boot readiness watcher ----------
+from core.adapters import tailscale as _ts_mod  # noqa: E402
+_orig_ts_has, _orig_ts_run, _orig_ts_demo = _ts_mod.has, _ts_mod.run, _ts_mod.DEMO
+try:
+    _ts_mod.DEMO = None
+    _ts_mod.has = lambda cmd: cmd == "tailscale"
+    _ts_calls = []
+
+    def _mock_ts_run(cmd, timeout=10):
+        _ts_calls.append(list(cmd))
+        return _ts_resp[tuple(cmd[:3])]
+
+    _ts_mod.run = _mock_ts_run
+    _ts_resp = {
+        ("tailscale", "status", "--json"): (0, json.dumps({"BackendState": "Starting"}), ""),
+        ("tailscale", "serve", "status"): (0, "{}", ""),
+    }
+    _ts_impl = _ts_mod.Impl({})
+    check(not _ts_impl.probe() and not _ts_mod.ready() and len(_ts_calls) == 2,
+          "tailscale: Starting state is not ready and skips serve status")
+
+    _ts_resp[("tailscale", "status", "--json")] = (0, "not-json", "")
+    check(not _ts_impl.probe() and not _ts_mod.ready(),
+          "tailscale: malformed status JSON returns False instead of raising")
+
+    _ts_resp[("tailscale", "status", "--json")] = (0, "\ufeff" + json.dumps({"BackendState": "Running"}), "")
+    _ts_resp[("tailscale", "serve", "status")] = (0, "{}", "")
+    check(_ts_impl.probe() and "serve" in _ts_impl.caps and _ts_mod.ready(),
+          "tailscale: Running state loads tailscale and serve capabilities")
+
+    _ts_resp[("tailscale", "serve", "status")] = (1, "", "permission denied")
+    check(_ts_impl.probe() and "tailscale" in _ts_impl.caps and "serve" not in _ts_impl.caps,
+          "tailscale: Running without serve permission still loads tailscale capability")
+
+    # watch_tailscale: exponential backoff, defers while update_pending.json exists, restarts once ready
+    _wdir = Path(tempfile.mkdtemp(prefix="hub-ts-watch-"))
+    _marker = _wdir / "update_pending.json"
+    _marker.write_text("{}", encoding="utf-8")
+    _sleeps, _logs, _restarts = [], [], []
+    _ready_seq = iter([False, False, True])
+
+    def _fake_sleep(secs):
+        _sleeps.append(secs)
+        if len(_sleeps) == 2 and _marker.exists():
+            _marker.unlink()
+
+    _res = _ts_mod.watch_tailscale(
+        _wdir,
+        _logs.append,
+        lambda: _restarts.append(1),
+        is_ready=lambda: next(_ready_seq),
+        poll=5,
+        max_poll=20,
+        sleep=_fake_sleep,
+    )
+    check(_res and len(_restarts) == 1 and len(_logs) == 1 and _sleeps == [5, 5, 10, 20],
+          "tailscale: watcher defers during update canary, backs off, and restarts once ready")
+finally:
+    _ts_mod.has, _ts_mod.run, _ts_mod.DEMO = _orig_ts_has, _orig_ts_run, _orig_ts_demo
+
 print(f"\n{ok} checks OK - data in {tmp}")

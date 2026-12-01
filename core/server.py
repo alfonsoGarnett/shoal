@@ -35,7 +35,7 @@ from .modules import static_file
 from . import crypto, deps, tailnet, ws
 from .approvals import Approvals
 from .blobs import Blobs
-from .detect import detect, run
+from .detect import detect, has, run
 from .identity import AUTH_HEADER, Identity, Pins, ub64
 from .modules import ModuleRegistry
 from .peering import Peering
@@ -1509,6 +1509,17 @@ def serve(bind="0.0.0.0"):
 
     threading.Thread(target=deps.ensure_crypto,
                      args=(core.mesh.data, core.mesh.log, core.mesh._restart), daemon=True).start()
+    from .adapters import tailscale as ts_adapter
+    if ("tailscale" not in core.by_name
+            and "tailscale" not in adapters_pkg.disabled()
+            and not ts_adapter.DEMO
+            and not os.environ.get("HUB_NO_RESTART")
+            and has("tailscale")):
+        threading.Thread(
+            target=ts_adapter.watch_tailscale,
+            args=(core.mesh.data, core.mesh.log, core.mesh._restart),
+            daemon=True,
+        ).start()
     print(
         f"[hub] {core.ctx['name']} ({core.platform['kind']}) caps={core.caps()} "
         f"protocol={PROTOCOL} version={core.mesh.running_version} ed25519={crypto.BACKEND} on {bind}:{PORT}",
