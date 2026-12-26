@@ -603,6 +603,110 @@ h = _FakeHandler(b"user=owner&password=pw")
 _good._handle_login(h)
 check(h.status == 303 and h.sent.get("Location") == "/", "funnel: no next still lands on / as before")
 
+# Funnel PWA recovery: manifest start_url rewrite, persistent sessions, sliding renewal, and login fallback.
+_rw = _funnel.Impl._rewrite_manifest
+_m1 = json.loads(_rw(b'{"name":"Cam","start_url":"/"}', "TOK123").decode())
+check(_m1["start_url"] == "/s/TOK123" and _m1["scope"] == "/",
+      "funnel: proxied manifest rewrites root start_url to /s/<token> with scope /")
+_m2 = json.loads(_rw(b'{"name":"Cam","start_url":"/live?cam=1","scope":"/"}', "TOK123").decode())
+check(_m2["start_url"] == "/s/TOK123?next=/live?cam=1",
+      "funnel: proxied manifest preserves safe subpath start_url via ?next=")
+check(_rw(b"not-json", "TOK123") is None, "funnel: malformed manifest is left untouched")
+
+# Persisted sessions survive restart and clear on auth change.
+_sp = tmp / "funnel_sessions.json"
+_sp.unlink(missing_ok=True)
+_p1 = _gate()
+_p1.sessions_path = _sp
+_p1.public_auth = {"user": "owner", "salt": "00", "iterations": 1,
+                   "hash": __import__("hashlib").pbkdf2_hmac("sha256", b"pw", b"\x00", 1).hex()}
+h = _FakeHandler(b"user=owner&password=pw")
+_p1._handle_login(h)
+check(_sp.exists(), "funnel: login persists session to funnel_sessions.json")
+_tok_hdr = h.sent.get("Set-Cookie", "")
+_tok_val = _tok_hdr.split("=", 1)[1].split(";", 1)[0]
+_p2 = _gate()
+_p2.sessions_path = _sp
+_p2._load_sessions()
+_ch = _FakeHandler(command="GET", path="/")
+_ch.headers["Cookie"] = f"{_funnel.AUTH_COOKIE}={_tok_val}"
+check(_p2._auth_ok(_ch), "funnel: persisted session remains valid after hub reload")
+# Sliding renewal triggers when less than SESSION_TTL - SESSION_RENEW_GAP remains.
+_p2.sessions[_tok_val] = time.time() + 100
+_ch2 = _FakeHandler(command="GET", path="/")
+_ch2.headers["Cookie"] = f"{_funnel.AUTH_COOKIE}={_tok_val}"
+check(_p2._auth_ok(_ch2) and getattr(_ch2, "_renew_auth", None) == _tok_val
+      and _p2.sessions[_tok_val] > time.time() + _funnel.SESSION_TTL - 60,
+      "funnel: active session slides forward and marks cookie for renewal")
+_p2.set_public_auth(_p1.public_auth)
+check(not _p2.sessions and not _sp.exists(), "funnel: changing public_auth clears persisted sessions")
+
+# Gate fallback when hubshare cookie is missing (e.g. iOS PWA after cookie eviction).
+from shares import Shares  # noqa: E402
+_fg = _gate()
+_fg.cookie = "hubshare"
+(tmp / "gate_shares").mkdir(exist_ok=True)
+_fg.shares = Shares(tmp / "gate_shares")
+_fg.shares.groups = [
+    {"token": "TOK_A", "name": "CamPanel", "expires": None,
+     "routes": [{"public_port": 8443, "name": "NettCam", "target": "http://127.0.0.1:8765"}]},
+    {"token": "TOK_B", "name": "Reader", "expires": None,
+     "routes": [{"public_port": 8443, "name": "UpToDate", "target": "http://127.0.0.1:4319"}]},
+    {"token": "TOK_EXP", "name": "Old", "expires": time.time() - 60,
+     "routes": [{"public_port": 8443, "name": "Expired", "target": "http://127.0.0.1:9999"}]},
+]
+check([x["token"] for x in _fg.shares.for_port(8443)] == ["TOK_A", "TOK_B"],
+      "shares: for_port returns only active groups for that port")
+# Unauthenticated without hubshare -> login page (not 404) when public_auth is configured.
+h = _FakeHandler(command="GET", path="/clip?id=7")
+h.headers["Host"] = "hub.ts.net:8443"
+_fg.gate(h)
+check(h.status == 200 and b'action="/__login"' in h.wfile.getvalue()
+      and b'value="/clip?id=7"' in h.wfile.getvalue(),
+      "funnel: missing hubshare shows login page with deep link when public_auth is set")
+# Without public_auth -> still 404 Not found.
+_fg.public_auth = {}
+h = _FakeHandler(command="GET", path="/")
+h.headers["Host"] = "hub.ts.net:8443"
+_fg.gate(h)
+check(h.status == 404, "funnel: missing hubshare stays 404 when public_auth is not configured")
+# Authenticated without hubshare & multiple shares on port -> localized chooser page.
+_fg.public_auth = {"user": "owner", "salt": "00", "hash": "ff", "iterations": 1}
+_fg.sessions["AUTH_TOK"] = time.time() + 3600
+h = _FakeHandler(command="GET", path="/")
+h.headers["Host"] = "hub.ts.net:8443"
+h.headers["Cookie"] = f"{_funnel.AUTH_COOKIE}=AUTH_TOK"
+h.headers["Accept-Language"] = "es-MX,es;q=0.9"
+_fg.gate(h)
+_choose_body = h.wfile.getvalue()
+check(h.status == 200 and b"Elegir servicio" in _choose_body
+      and b'href="/s/TOK_A"' in _choose_body and b'href="/s/TOK_B"' in _choose_body,
+      "funnel: authenticated visitor without hubshare sees localized service chooser")
+# /s/<token>?next=... honors safe next and rejects external redirects.
+h = _FakeHandler(command="GET", path="/s/TOK_A?next=%2Fclip%3Fid%3D7")
+h.headers["Host"] = "hub.ts.net:8443"
+_fg.gate(h)
+check(h.status == 302 and h.sent.get("Location") == "/clip?id=7"
+      and f"Max-Age={_funnel.SHARE_FOREVER_TTL}" in h.sent.get("Set-Cookie", ""),
+      "funnel: /s/<token> sets long cookie for forever share and follows safe next")
+h = _FakeHandler(command="GET", path="/s/TOK_A?next=//evil.example")
+h.headers["Host"] = "hub.ts.net:8443"
+_fg.gate(h)
+check(h.status == 302 and h.sent.get("Location") == "/",
+      "funnel: /s/<token> refuses off-hub next redirect")
+# Authenticated without hubshare & single share on port -> proxies directly and sets hubshare.
+_fg.shares.groups = [_fg.shares.groups[0]]
+_proxied = []
+_fg.proxy = lambda h, target, share=None, extra_cookies=(): _proxied.append((target, share["token"], list(extra_cookies)))
+h = _FakeHandler(command="GET", path="/")
+h.headers["Host"] = "hub.ts.net:8443"
+h.headers["Cookie"] = f"{_funnel.AUTH_COOKIE}=AUTH_TOK"
+_fg.gate(h)
+check(len(_proxied) == 1 and _proxied[0][0] == "http://127.0.0.1:8765"
+      and _proxied[0][1] == "TOK_A"
+      and any("hubshare=TOK_A" in c for c in _proxied[0][2]),
+      "funnel: single share on port auto-selects and restores hubshare cookie after login")
+
 check(disk_room(tmp, 1) is None, "uploads: a small file fits")
 check("not enough disk space" in (disk_room(tmp, 1 << 60) or ""), "uploads: a file bigger than the free disk is refused")
 

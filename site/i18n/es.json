@@ -640,5 +640,7 @@
   "funnel.wrong": "Usuario o contraseña incorrectos.",
   "funnel.busy": "Demasiados intentos. Espera un momento.",
   "funnel.invalid": "Datos de acceso no válidos.",
-  "funnel.unconfigured": "El acceso público no está configurado."
+  "funnel.unconfigured": "El acceso público no está configurado.",
+  "funnel.chooseTitle": "Elegir servicio",
+  "funnel.chooseLede": "Selecciona el servicio a abrir"
 }
