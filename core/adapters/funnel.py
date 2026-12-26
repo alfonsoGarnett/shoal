@@ -11,6 +11,7 @@ import hmac
 import html
 import ipaddress
 import json
+import os
 import secrets
 import select
 import socket
@@ -24,7 +25,11 @@ from . import Adapter
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
 AUTH_COOKIE = "hubauth"
-SESSION_TTL = 7 * 86400
+SESSION_TTL = 30 * 86400
+SESSION_RENEW_GAP = 86400      # renew a sliding session cookie at most once a day
+SESSION_MAX = 256              # cap persisted login sessions on disk
+SHARE_FOREVER_TTL = 365 * 86400
+MANIFEST_MAX_BODY = 256 * 1024
 LOGIN_MAX_BODY = 4096          # a user name and a password; anything bigger is not a login
 LOGIN_MAX_TRIES = 5            # failures per client IP before it waits
 LOGIN_LOCK = 300               # seconds
@@ -61,8 +66,10 @@ class Impl(Adapter):
         self.shares = Shares(self.ctx["data"])
         self.cookie = COOKIE
         self.public_auth = self.ctx["config"].get("public_auth") or {}
+        self.sessions_path = Path(self.ctx["data"]) / "funnel_sessions.json"
         self.sessions = {}
         self.sessions_lock = threading.Lock()
+        self._load_sessions()
         self.login_failures = {}
         self.login_checks = threading.BoundedSemaphore(2)  # PBKDF2 is slow on purpose: cap the CPU it can take
         return True
@@ -76,6 +83,58 @@ class Impl(Adapter):
         with self.sessions_lock:
             self.public_auth = dict(auth or {})
             self.sessions.clear()
+            self._save_sessions_locked()
+
+    def _load_sessions(self):
+        path = getattr(self, "sessions_path", None)
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        loaded = {}
+        for token, until in raw.items():
+            if isinstance(token, str) and token and isinstance(until, (int, float)) and until > now:
+                loaded[token] = float(until)
+        with self.sessions_lock:
+            self.sessions.update(loaded)
+
+    def _save_sessions_locked(self):
+        path = getattr(self, "sessions_path", None)
+        if not path:
+            return
+        now = time.time()
+        live = {t: u for t, u in self.sessions.items() if isinstance(u, (int, float)) and u > now}
+        if len(live) > SESSION_MAX:
+            keep = sorted(live, key=lambda t: live[t], reverse=True)[:SESSION_MAX]
+            live = {t: live[t] for t in keep}
+        self.sessions.clear()
+        self.sessions.update(live)
+        path = Path(path)
+        if not live:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        tmp = path.with_suffix(".tmp")
+        try:
+            data = json.dumps(live).encode("utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ---------- helpers ----------
     @staticmethod
@@ -151,11 +210,18 @@ class Impl(Adapter):
         cookie = self._cookies(h).get(AUTH_COOKIE)
         if not cookie:
             return False
+        now = time.time()
         with self.sessions_lock:
             until = self.sessions.get(cookie)
-            if not until or until < time.time():
-                self.sessions.pop(cookie, None)
+            if not until or until < now:
+                if cookie in self.sessions:
+                    self.sessions.pop(cookie, None)
+                    self._save_sessions_locked()
                 return False
+            if until - now < SESSION_TTL - SESSION_RENEW_GAP:
+                self.sessions[cookie] = now + SESSION_TTL
+                self._save_sessions_locked()
+                h._renew_auth = cookie
         return True
 
     def _password_ok(self, user, password):
@@ -286,23 +352,117 @@ button{width:100%;margin-top:18px;padding:11px;border:0;border-radius:9px;backgr
         token = secrets.token_urlsafe(24)
         with self.sessions_lock:
             self.sessions[token] = now + SESSION_TTL
+            self._save_sessions_locked()
         h.send_response(303)
-        h.send_header("Set-Cookie", f"{AUTH_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL}; Secure; HttpOnly; SameSite=Lax")
+        h.send_header("Set-Cookie", self._auth_cookie_header(token))
         h.send_header("Location", next_path)
         h.send_header("Content-Length", "0")
         h.end_headers()
 
+    @staticmethod
+    def _auth_cookie_header(token):
+        return f"{AUTH_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL}; Secure; HttpOnly; SameSite=Lax"
+
+    def _share_cookie_header(self, share):
+        age = SHARE_FOREVER_TTL if share["expires"] is None else max(5, int(share["expires"] - time.time()))
+        return f"{self.cookie}={share['token']}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Lax"
+
+    def _renewal_cookies(self, h, share, force_share=False):
+        cookies = []
+        renew_auth = getattr(h, "_renew_auth", None)
+        if renew_auth:
+            cookies.append(self._auth_cookie_header(renew_auth))
+        if share and (force_share or (share.get("expires") is None
+                                      and getattr(h, "command", "") == "GET"
+                                      and "text/html" in (h.headers.get("Accept") or "").lower())):
+            cookies.append(self._share_cookie_header(share))
+        return cookies
+
+    @staticmethod
+    def _is_manifest_path(path):
+        low = path.lower()
+        return low.endswith(".webmanifest") or low.endswith("/manifest.json") or low == "/manifest.json"
+
+    @classmethod
+    def _rewrite_manifest(cls, raw, token):
+        """Point a proxied web app manifest's start_url at /s/<token> so installed PWAs
+        (especially on iOS) recover the hubshare cookie automatically if it is ever purged."""
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        orig = str(data.get("start_url") or "/").strip()
+        if orig in ("", "/", "./"):
+            start = f"/s/{token}"
+        elif orig.startswith("/"):
+            safe = cls._safe_next(orig)
+            start = f"/s/{token}" if safe == "/" else f"/s/{token}?next={urllib.parse.quote(safe, safe='/?=&')}"
+        else:
+            start = f"/s/{token}"
+        data["start_url"] = start
+        if not data.get("scope"):
+            data["scope"] = "/"
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+    def _choose_share_page(self, h, groups, port):
+        """Shown after a valid login when the visitor has no hubshare cookie and more than
+        one shared service is active on this port."""
+        lang = self._visitor_lang(h)
+        t = login_text(lang)
+        next_path = self._safe_next(getattr(h, "path", "/")) if getattr(h, "command", "GET") in ("GET", "HEAD") else "/"
+        suffix = "" if next_path == "/" else f"?next={urllib.parse.quote(next_path, safe='/?=&')}"
+        links = []
+        for g in groups:
+            route = self.shares.target_for(g, port)
+            label = (route.get("name") if route else None) or g.get("name") or "Service"
+            href = f"/s/{g['token']}{suffix}"
+            links.append(f'<a class="svc" href="{html.escape(href)}">{html.escape(str(label))}</a>')
+        body = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title><style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d0c;color:#e8ebe4;
+font:16px/1.4 system-ui,-apple-system,Segoe UI,sans-serif}
+main{width:min(360px,calc(100vw - 32px));padding:28px;border:1px solid #29302b;border-radius:14px;background:#111512}
+h1{margin:0 0 6px;font-size:24px;letter-spacing:-.03em}p{color:#9aa59d;margin:0 0 18px}
+.svc{display:block;width:100%;margin-top:10px;padding:12px 14px;border:1px solid #374139;border-radius:9px;
+background:#0b0d0c;color:#e8ebe4;text-decoration:none;font-weight:600;text-align:center}
+.svc:hover,.svc:focus{border-color:#c4ea6c;color:#c4ea6c}
+</style></head><body><main><h1>__TITLE__</h1>
+<p>__LEDE__</p>__LINKS__</main></body></html>"""
+        for key, value in (("__LANG__", lang),
+                           ("__TITLE__", t.get("chooseTitle", "Choose service")),
+                           ("__LEDE__", t.get("chooseLede", "Select the service to open"))):
+            body = body.replace(key, html.escape(value))
+        body = body.replace("__LINKS__", "".join(links))
+        raw = body.encode("utf-8")
+        h.send_response(200)
+        h.send_header("Content-Type", "text/html; charset=utf-8")
+        h.send_header("Content-Length", str(len(raw)))
+        h.send_header("Content-Language", lang)
+        h.send_header("Vary", "Accept-Language")
+        h.send_header("Cache-Control", "no-store")
+        for ck in self._renewal_cookies(h, None):
+            h.send_header("Set-Cookie", ck)
+        h.end_headers()
+        if h.command != "HEAD":
+            h.wfile.write(raw)
+
     # ---------- gatekeeper ----------
     def gate(self, h):
         port = self._public_port(h)
-        path = urllib.parse.urlparse(h.path).path
+        parsed = urllib.parse.urlparse(h.path)
+        path = parsed.path
         if path.startswith("/s/"):
             share = self.shares.valid(path[3:].strip("/"))
             if share:
-                age = 30 * 86400 if share["expires"] is None else max(5, int(share["expires"] - time.time()))
+                qs = urllib.parse.parse_qs(parsed.query)
+                dest = self._safe_next((qs.get("next") or ["/"])[0])
                 h.send_response(302)
-                h.send_header("Set-Cookie", f"{self.cookie}={share['token']}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Lax")
-                h.send_header("Location", "/")
+                h.send_header("Set-Cookie", self._share_cookie_header(share))
+                h.send_header("Location", dest)
                 h.send_header("Content-Length", "0")
                 h.end_headers()
                 return
@@ -311,14 +471,25 @@ button{width:100%;margin-top:18px;padding:11px;border:0;border-radius:9px;backgr
                 return self._handle_login(h)
             return self._login_page(h)
         share = self.shares.valid(self._cookies(h).get(self.cookie, ""), port)
+        force_share_cookie = False
         if not share:
-            return self._not_found(h)
-        if not self._auth_ok(h):
+            avail = self.shares.for_port(port)
+            if not avail or not (self.public_auth or {}).get("user"):
+                return self._not_found(h)
+            if not self._auth_ok(h):
+                return self._login_page(h)
+            if len(avail) == 1:
+                share = avail[0]
+                force_share_cookie = True
+            else:
+                return self._choose_share_page(h, avail, port)
+        elif not self._auth_ok(h):
             return self._login_page(h)
         route = self.shares.target_for(share, port)
         if not route:
             return self._not_found(h)
-        self.proxy(h, route["target"])
+        self.proxy(h, route["target"], share=share,
+                   extra_cookies=self._renewal_cookies(h, share, force_share=force_share_cookie))
 
     @staticmethod
     def _not_found(h):
@@ -331,18 +502,21 @@ button{width:100%;margin-top:18px;padding:11px;border:0;border-radius:9px;backgr
             h.wfile.write(body)
 
     # ---------- HTTP / WebSocket proxy ----------
-    def proxy(self, h, target):
+    def proxy(self, h, target, share=None, extra_cookies=()):
         if (h.headers.get("Upgrade") or "").lower() == "websocket":
             return self.proxy_ws(h, target)
         import http.client
         u = urllib.parse.urlparse(target)
+        req_path = urllib.parse.urlparse(h.path).path
+        want_manifest = bool(share and h.command == "GET" and self._is_manifest_path(req_path))
         n = self._body_length(h, PROXY_MAX_BODY)
         if n is None:
             return self._refuse(h, 413, "Payload too large")
         if h.headers.get("Transfer-Encoding"):  # chunked uploads are not forwarded (no length to stream)
             return self._refuse(h, 411, "Length required")
         hdrs = {k: v for k, v in h.headers.items()
-                if k.lower() not in HOP and not k.lower().startswith("tailscale-")}
+                if k.lower() not in HOP and not k.lower().startswith("tailscale-")
+                and not (want_manifest and k.lower() == "accept-encoding")}
         if "Cookie" in hdrs:
             rest = "; ".join(c.strip() for c in hdrs["Cookie"].split(";")
                              if not c.strip().startswith((self.cookie + "=", AUTH_COOKIE + "=")))
@@ -368,13 +542,37 @@ button{width:100%;margin-top:18px;padding:11px;border:0;border-radius:9px;backgr
                 conn.send(chunk)
                 left -= len(chunk)
             r = conn.getresponse()
+            ct = (r.getheader("Content-Type") or "").lower()
+            ce = (r.getheader("Content-Encoding") or "").strip().lower()
+            is_manifest = bool(share and r.status == 200 and h.command == "GET"
+                               and (want_manifest or "application/manifest+json" in ct)
+                               and ce in ("", "identity"))
+            rewritten = None
+            raw_body = None
+            if is_manifest:
+                try:
+                    cl = int(r.getheader("Content-Length") or 0)
+                except ValueError:
+                    cl = MANIFEST_MAX_BODY + 1
+                if cl <= MANIFEST_MAX_BODY:
+                    raw_body = r.read(MANIFEST_MAX_BODY + 1)
+                    if len(raw_body) <= MANIFEST_MAX_BODY:
+                        rewritten = self._rewrite_manifest(raw_body, share["token"])
             h.send_response(r.status, r.reason)
+            skip_hdrs = set(HOP)
+            if rewritten is not None:
+                skip_hdrs.update({"cache-control", "etag"})
             for k, v in r.getheaders():
-                if k.lower() in HOP:
+                if k.lower() in skip_hdrs:
                     continue
                 if k.lower() == "location":
                     v = v.replace(f"{u.scheme}://{u.hostname}:{u.port}", "")
                 h.send_header(k, v)
+            if rewritten is not None:
+                h.send_header("Content-Length", str(len(rewritten)))
+                h.send_header("Cache-Control", "no-store")
+            for ck in extra_cookies:
+                h.send_header("Set-Cookie", ck)
             h.send_header("Connection", "close")
             # Let pages on this hub's other public ports frame the service (see
             # H.end_headers). The host is this node's own Tailscale name, never the
@@ -384,14 +582,27 @@ button{width:100%;margin-top:18px;padding:11px;border:0;border-radius:9px;backgr
                 h._frame_ancestors = f"'self' https://{own}:*"
             h.end_headers()
             if h.command != "HEAD":
-                # read1: forward whatever has arrived. read(64 KB) waited for a full
-                # 64 KB, holding back MJPEG frames (~50 KB each) until the next one.
-                while True:
-                    chunk = r.read1(1 << 16)
-                    if not chunk:
-                        break
-                    h.wfile.write(chunk)
+                if rewritten is not None:
+                    h.wfile.write(rewritten)
                     h.wfile.flush()
+                elif raw_body is not None:
+                    h.wfile.write(raw_body)
+                    h.wfile.flush()
+                    while True:
+                        chunk = r.read1(1 << 16)
+                        if not chunk:
+                            break
+                        h.wfile.write(chunk)
+                        h.wfile.flush()
+                else:
+                    # read1: forward whatever has arrived. read(64 KB) waited for a full
+                    # 64 KB, holding back MJPEG frames (~50 KB each) until the next one.
+                    while True:
+                        chunk = r.read1(1 << 16)
+                        if not chunk:
+                            break
+                        h.wfile.write(chunk)
+                        h.wfile.flush()
         except Exception as e:
             try:
                 h.send_error(502, f"service unavailable ({type(e).__name__})")

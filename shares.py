@@ -255,6 +255,20 @@ class Shares:
                 return route
         return None
 
+    def for_port(self, public_port):
+        """Active (non-expired) groups that have a route on `public_port`, in order."""
+        port = int(public_port)
+        now = time.time()
+        with self.lock:
+            groups = list(self.groups)
+        out = []
+        for g in groups:
+            if g["expires"] is not None and now >= g["expires"]:
+                continue
+            if port in self._ports(g):
+                out.append(g)
+        return out
+
     def _expiry(self):
         while True:
             with self.lock:

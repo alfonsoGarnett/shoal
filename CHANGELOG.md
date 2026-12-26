@@ -11,6 +11,7 @@
 
 - **A failed Funnel publish no longer takes down what was already public.** A client/daemon version warning from Tailscale made the Serve state unreadable after the existing group had been stopped, so publishing lost the old link and created nothing. Only stdout is parsed now, and publishing no longer stops anything.
 - **Starting before Tailscale at boot no longer hides Serve routes permanently.** If `tailscaled` was not yet running when the hub probed its adapters at startup, Shoal stayed without its Tailscale, Serve, Funnel and Push capabilities until restarted by hand. When the Tailscale CLI is installed but not yet ready at startup, Shoal now watches in the background and restarts once Tailscale reaches `Running`, and the Windows installer adds a 30 s logon delay to the scheduled task.
+- **Installed Funnel PWAs (such as iOS Home Screen apps) no longer hit `Not found` when cookies expire.** Shoal now rewrites proxied web app manifests so `start_url` opens `/s/<token>` (keeping `scope: "/"`), persists Funnel login sessions across hub restarts, slides cookie expiration on activity, and shows the login page (followed by auto-selection or a service chooser) instead of `404` when `hubshare` is missing on a password-protected port.
 
 ### Added
 
